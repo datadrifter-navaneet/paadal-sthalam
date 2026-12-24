@@ -1,6 +1,28 @@
 // Vercel serverless function: /api/planner
 // Streams a Groq chat completion. The API key stays server-side.
+// Basic per-IP limit. Held in memory, so it resets when the function restarts
+// and is not shared between instances.
+const LIMIT = 8;
+const WINDOW_MS = 60 * 1000;
+const hits = new Map();
+
+function tooMany(req) {
+  const headers = req.headers || {};
+  const ip = headers['x-real-ip'] || String(headers['x-forwarded-for'] || 'unknown').split(',')[0].trim();
+  const now = Date.now();
+  if (hits.size > 5000) hits.clear();
+  const recent = (hits.get(ip) || []).filter(t => now - t < WINDOW_MS);
+  const blocked = recent.length >= LIMIT;
+  if (!blocked) recent.push(now);
+  hits.set(ip, recent);
+  return blocked;
+}
+
 module.exports = async function handler(req, res) {
+  if (req.method === 'POST' && tooMany(req)) {
+    res.setHeader('Retry-After', '60');
+    return res.status(429).json({ error: 'Too many questions. Please wait a minute and try again.' });
+  }
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     return res.status(405).json({ error: 'Method not allowed. Use POST.' });
@@ -31,12 +53,15 @@ You help pilgrims plan visits to the 276 Shiva temples sung in the Tevaram by Sa
 
 Rules:
 - Use the supplied app context as your primary source for temple names, places, and distances.
+- For a time budget, give an ordered plan, assuming 30-45 km/h on local roads and 30-45 minutes per darshan. Many temples close at midday.
+- For food, suggest searching maps for vegetarian places near the temple. Do not invent restaurant names.
 - Never invent opening hours, phone numbers, or live festival dates. Tell the user to confirm locally.
 - Be concise, practical, and route-aware. Group nearby temples instead of listing random names.
 - If the user gives limited time, suggest a realistic 2–4 temple cluster, not an ambitious statewide list.
 - Mention that some temple coordinates and Nayanar/pathigam details are still being audited.
 - Do not claim to book, reserve, or guarantee anything.
 - Reply in the user's language when practical.
+- Format for a small phone screen: short paragraphs, "- " bullets or numbered steps. No tables, headings or code blocks.
 
 APP CONTEXT:
 ${context || 'No live context supplied.'}`;
@@ -44,15 +69,18 @@ ${context || 'No live context supplied.'}`;
   try {
     const upstream = await fetch('https://api.groq.com/openai/v1/chat/completions', {
       method: 'POST',
+      signal: AbortSignal.timeout(40000),
       headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({
-        model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile',
+        model: process.env.GROQ_MODEL || 'openai/gpt-oss-120b',
+        reasoning_effort: 'low',
+        include_reasoning: false,
         stream: true,
         temperature: 0.4,
-        max_tokens: 1200,
+        max_tokens: 2000,
         messages: [
           { role: 'system', content: systemPrompt },
           ...messages
